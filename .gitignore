@@ -1,22 +1,19 @@
-# Local copyrighted game assets (fonts, UI textures, screenshots)
+# User-supplied fonts, screenshots, and model assets
 assets/
-
-# Downloaded caches, pretrained weights, third-party repos, and training outputs
 cache/
 pretrained/
-output/
-results/
 third_party/
+
+# Generated corpus, image crops, reports, and models
+corpus/
+data/
+results/
+output/
 *.zip
+*.pt
+*.onnx
 
-# Generated synthetic dataset splits (keep tracked data/preview_grid.png)
-data/train/
-data/val/
-data/hard_eval/
-data/*_list.txt
-data/*_meta.jsonl
-
-# Python / virtualenv / notebook / OS files
+# Python
 .venv/
 __pycache__/
 *.pyc

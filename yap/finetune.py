@@ -11,6 +11,9 @@ import torch
 from onnx2torch import convert
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
+from rapidfuzz.distance import Levenshtein
+import re
+import unicodedata
 
 HEIGHT, WIDTH = 32, 384
 
@@ -44,7 +47,7 @@ def verify(model_path, dictionary_path):
     words = load_dictionary(dictionary_path)
     model = load_model(model_path).eval()
     session = ort.InferenceSession(str(model_path), providers=['CPUExecutionProvider'])
-    for batch in (1, 4):
+    for batch in (1, 4, 5):
         x = np.random.default_rng(batch).random((batch, 1, HEIGHT, WIDTH), dtype=np.float32)
         expected = session.run(None, {session.get_inputs()[0].name: x})[0]
         with torch.no_grad():
@@ -106,13 +109,74 @@ def decode(output, words):
     return result
 
 
+def text_template(text):
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return re.sub(r"\d+", "#", "".join(c for c in text if not c.isspace()))
+
+
+def metrics(rows):
+    chars = sum(len(text) for text, _ in rows)
+    exact = sum(text == pred for text, pred in rows)
+    edits = sum(Levenshtein.distance(text, pred) for text, pred in rows)
+    deletion_rows = sum(any(op.tag == "delete" for op in Levenshtein.editops(text, pred))
+                        for text, pred in rows)
+    four = [(text, pred) for text, pred in rows if len(text) == 4 and
+            all("\u4e00" <= c <= "\u9fff" for c in text)]
+    return {
+        "count": len(rows), "exact": exact, "exact_acc": exact / len(rows) if rows else None,
+        "characters": chars, "edits": edits, "cer": edits / chars if chars else None,
+        "deletion_rows": deletion_rows, "four_char_count": len(four),
+        "four_char_exact": sum(t == p for t, p in four),
+        "four_to_three": sum(len(p) == 3 and Levenshtein.distance(t, p) == 1 for t, p in four),
+    }
+
+
+def evaluate(args):
+    words = load_dictionary(args.dictionary)
+    samples = Crops(args.labels, args.image_dir, words)
+    loader = DataLoader(samples, batch_size=args.batch_size, num_workers=0)
+    session = ort.InferenceSession(str(args.model), providers=["CPUExecutionProvider"])
+    predictions = []
+    for images, texts in loader:
+        output = session.run(None, {session.get_inputs()[0].name: images.numpy()})[0]
+        if output.shape != (24, len(texts), len(words)):
+            raise ValueError(f"Unexpected ONNX shape {output.shape}")
+        predictions.extend(zip(texts, decode(torch.from_numpy(output), words)))
+    summary = metrics(predictions)
+    by_style = {}
+    if args.metadata:
+        by_path = {str(Path(r["path"])): r["style"] for r in
+                   map(json.loads, Path(args.metadata).read_text(encoding="utf-8").splitlines())}
+        for (path, _), result in zip(samples.rows, predictions):
+            style = by_path[str(path.relative_to(samples.root))]
+            by_style.setdefault(style, []).append(result)
+    records = [{"path": str(path.relative_to(samples.root)), "gt": text, "pred": pred}
+               for (path, _), (text, pred) in zip(samples.rows, predictions)]
+    result = {"model": str(args.model), "overall": summary,
+              "by_style": {style: metrics(rows) for style, rows in by_style.items()},
+              "predictions": records}
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False), flush=True)
+
+
+def validation_accuracy(model, loader, words):
+    model.eval()
+    rows = []
+    with torch.no_grad():
+        for images, texts in loader:
+            rows.extend(zip(texts, decode(model(images.to("cuda")), words)))
+    return metrics(rows)
+
+
 def train(args):
     words = load_dictionary(args.dictionary)
     train_set = Crops(args.train_labels, args.image_dir, words)
     val_set = Crops(args.val_labels, args.image_dir, words)
-    overlap = {text for _, text in train_set.rows} & {text for _, text in val_set.rows}
+    overlap = {text_template(text) for _, text in train_set.rows} & {text_template(text) for _, text in val_set.rows}
     if overlap:
-        raise ValueError(f'Train and validation share {len(overlap)} distinct text labels')
+        raise ValueError(f'Train and validation share {len(overlap)} normalized text templates')
     if not torch.cuda.is_available():
         raise RuntimeError('CUDA is unavailable; install a CUDA-enabled PyTorch build')
     torch.manual_seed(args.seed)
@@ -123,7 +187,10 @@ def train(args):
     val_loader = DataLoader(val_set, batch_size=args.batch_size, num_workers=0)
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
-    best = -1.0
+    initial = validation_accuracy(model, val_loader, words)
+    print(f"baseline validation: {json.dumps(initial)}", flush=True)
+    best = initial["exact_acc"]
+    torch.save(model.state_dict(), out / "best.pt")
     for epoch in range(args.epochs):
         model.train()
         for step, (images, texts) in enumerate(train_loader, 1):
@@ -140,14 +207,9 @@ def train(args):
             optimizer.step()
             if step % 50 == 0:
                 print(f'epoch={epoch+1} step={step}/{len(train_loader)} loss={loss.item():.5f}', flush=True)
-        model.eval()
-        exact = 0
-        with torch.no_grad():
-            for images, texts in val_loader:
-                predictions = decode(model(images.to('cuda')), words)
-                exact += sum(a == b for a, b in zip(predictions, texts))
-        accuracy = exact / len(val_set)
-        print(f'epoch={epoch+1} val_exact={exact}/{len(val_set)} ({accuracy:.4%})', flush=True)
+        report = validation_accuracy(model, val_loader, words)
+        accuracy = report["exact_acc"]
+        print(f"epoch={epoch+1} validation: {json.dumps(report)}", flush=True)
         torch.save(model.state_dict(), out / 'latest.pt')
         if accuracy > best:
             best = accuracy
@@ -160,6 +222,7 @@ def export(args):
     model.load_state_dict(torch.load(args.checkpoint, map_location='cpu', weights_only=True))
     model.eval()
     x = torch.rand(1, 1, HEIGHT, WIDTH)
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(model, x, args.output, input_names=['input'], output_names=['output'],
                       dynamic_axes={'input': {0: 'image_num'}, 'output': {1: 'image_num'}},
                       opset_version=11, dynamo=False)
@@ -179,7 +242,7 @@ def export(args):
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest='command', required=True)
-    for name in ('verify', 'train', 'export'):
+    for name in ('verify', 'train', 'export', 'evaluate'):
         p = sub.add_parser(name)
         p.add_argument('--model', required=True)
         p.add_argument('--dictionary', required=True)
@@ -192,6 +255,12 @@ def main():
             p.add_argument('--batch-size', type=int, default=16)
             p.add_argument('--lr', type=float, default=0.00001)
             p.add_argument('--seed', type=int, default=42)
+        if name == 'evaluate':
+            p.add_argument('--image-dir', required=True)
+            p.add_argument('--labels', required=True)
+            p.add_argument('--metadata')
+            p.add_argument('--batch-size', type=int, default=16)
+            p.add_argument('--output', required=True)
         if name == 'export':
             p.add_argument('--checkpoint', required=True)
             p.add_argument('--output', required=True)
@@ -200,6 +269,8 @@ def main():
         verify(args.model, args.dictionary)
     elif args.command == 'train':
         train(args)
+    elif args.command == 'evaluate':
+        evaluate(args)
     else:
         export(args)
 

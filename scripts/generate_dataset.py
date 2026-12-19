@@ -1,19 +1,11 @@
 #!/usr/bin/env python3
-"""Generate realistic single-line Genshin Impact UI OCR datasets for PP-OCRv6_small_rec.
-
-Simulates BetterGI's actual input crop distributions:
-  - pickup_normal (35%): translucent dark pickup strip over varied scene bg, white text + shadow, loose crop
-  - pickup_stress (25%): fade-in translucency or press-glow halo (Issue #2664), bright bg bleed-through
-  - light_ui      (20%): warm parchment/cream artifact/menu background, dark brown/charcoal text, tight crop
-  - dark_ui       (20%): dark translucent HUD/dialog background, white/gold/orange highlight text, tight crop
-"""
-
+"""Render synthetic Yap pickup text crops with normal, fade-in and glow styles."""
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import random
+import unicodedata
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -21,13 +13,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from fontTools.ttLib import TTFont
 
-STYLE_WEIGHTS: list[tuple[str, float]] = [
-    ("pickup_normal", 0.35),
-    ("pickup_stress", 0.25),
-    ("light_ui", 0.20),
-    ("dark_ui", 0.20),
-]
+STYLES = ("pickup_normal", "pickup_fade", "pickup_glow")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -154,37 +142,6 @@ def sample_background(w: int, h: int, rng: random.Random, np_rng: np.random.Gene
         except Exception:
             pass
     return make_procedural_bg(w, h, rng, np_rng, force_bright=force_bright)
-
-
-def apply_degradations(img: Image.Image, rng: random.Random, np_rng: np.random.Generator) -> Image.Image:
-    # Mild aspect jitter & game resolution resampling simulation
-    if rng.random() < 0.7:
-        scale = rng.uniform(0.72, 1.25)
-        ax = rng.uniform(0.94, 1.06)
-        nw = max(12, int(round(img.width * scale * ax)))
-        nh = max(16, int(round(img.height * scale)))
-        interp = rng.choice([Image.Resampling.BILINEAR, Image.Resampling.BICUBIC])
-        img = img.resize((nw, nh), interp)
-
-    # Slight Gaussian blur (anti-aliasing / motion / scaling blur)
-    if rng.random() < 0.45:
-        img = img.filter(ImageFilter.GaussianBlur(radius=rng.uniform(0.3, 0.85)))
-
-    # Subtle sensor/quantization noise
-    if rng.random() < 0.55:
-        arr = np.asarray(img, dtype=np.float32)
-        sigma = rng.uniform(1.0, 5.0)
-        arr = arr + np_rng.normal(0.0, sigma, arr.shape).astype(np.float32)
-        img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
-
-    # Occasional JPEG compression artifacts
-    if rng.random() < 0.35:
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=rng.randint(75, 98))
-        buf.seek(0)
-        img = Image.open(buf).convert("RGB")
-
-    return img
 
 
 def build_genshin_pill_overlay(
@@ -330,135 +287,55 @@ def render_sample(
     np_rng: np.random.Generator,
     pill_overlay_path: str | None = None,
 ) -> Image.Image:
-    font_size = rng.randint(20, 32) if style.startswith("pickup") else rng.randint(18, 34)
-    font = ImageFont.truetype(font_path, font_size, index=font_index)
+    if style not in STYLES:
+        raise ValueError(f"Unknown pickup style: {style}")
 
-    # Measure text bounding box accurately
-    dummy = Image.new("RGB", (8, 8))
-    d0 = ImageDraw.Draw(dummy)
-    bbox = d0.textbbox((0, 0), text, font=font)
-    tw = max(4, bbox[2] - bbox[0])
-    th = max(8, bbox[3] - bbox[1])
+    # Yap's upstream generator renders 85–103 px glyphs on a roughly
+    # 2000x120 surface, then resizes to its fixed 384x32 input. Keep the
+    # character width and left alignment independent of the label length.
+    width, height = 384, 32
+    source_width = rng.randint(1920, 2080)
+    font = ImageFont.truetype(font_path, rng.randint(85, 103), index=font_index)
+    mask = Image.new("L", (source_width, 120), 0)
+    draw = ImageDraw.Draw(mask)
+    bbox = draw.textbbox((0, 0), text, font=font)
+    x = rng.randint(10, 90) - bbox[0]
+    y = (120 - (bbox[3] - bbox[1])) // 2 - bbox[1] + rng.randint(-8, 8)
+    draw.text((x, y), text, font=font, fill=255, stroke_width=rng.randint(0, 1))
+    mask = mask.resize((width, height), Image.Resampling.BILINEAR)
+    alpha = np.asarray(mask, dtype=np.float32) / 255
 
-    if style in ("pickup_normal", "pickup_stress"):
-        is_stress = style == "pickup_stress"
-        # Full pill geometry matching real 299x71 screenshot (text height ~25px, pill ~56-62px + thin outer bg)
-        outer_pad_y = rng.randint(3, 8)
-        pill_h = max(th + 22, int(round(th * rng.uniform(2.25, 2.65))))
-        full_h = pill_h + outer_pad_y * 2
-
-        pad_left = rng.randint(2, 10)
-        # Simulate TextRectExtractor.cs loose right margin & pill fade tail
-        pad_right = rng.randint(10, 52) if is_stress else rng.randint(8, 46)
-        cw = tw + pad_left + pad_right
-
-        force_bright = rng.random() < (0.65 if is_stress else 0.28)
-        bg = sample_background(cw, full_h, rng, np_rng, force_bright=force_bright).convert("RGBA")
-
-        pill = build_genshin_pill_overlay(
-            cw,
-            pill_h,
-            rng,
-            stress=is_stress,
-            pill_overlay_path=pill_overlay_path,
-        )
-        pill_layer = Image.new("RGBA", (cw, full_h), (0, 0, 0, 0))
-        pill_layer.paste(pill, (0, outer_pad_y))
-        canvas = Image.alpha_composite(bg, pill_layer)
-
-        # Center text vertically inside the pill
-        tx = pad_left - bbox[0]
-        ty = outer_pad_y + (pill_h - th) // 2 - bbox[1]
-
-        # Subtle dark drop shadow
-        shadow_layer = Image.new("RGBA", (cw, full_h), (0, 0, 0, 0))
-        sd = ImageDraw.Draw(shadow_layer)
-        sd.text((tx + 1, ty + 1), text, font=font, fill=(0, 0, 0, rng.randint(110, 180)))
-        canvas = Image.alpha_composite(canvas, shadow_layer)
-
-        if is_stress:
-            mode = rng.choice(["fade_in", "press_glow", "both"])
-            if mode in ("press_glow", "both"):
-                glow = Image.new("RGBA", (cw, full_h), (0, 0, 0, 0))
-                gd = ImageDraw.Draw(glow)
-                glow_color = rng.choice([(255, 255, 255), (255, 245, 210), (235, 245, 255)])
-                glow_alpha = rng.randint(145, 240)
-                gd.text(
-                    (tx, ty),
-                    text,
-                    font=font,
-                    fill=(*glow_color, glow_alpha),
-                    stroke_width=rng.randint(1, 2),
-                    stroke_fill=(*glow_color, glow_alpha),
-                )
-                glow = glow.filter(ImageFilter.GaussianBlur(radius=rng.uniform(1.2, 2.6)))
-                canvas = Image.alpha_composite(canvas, glow)
-            text_alpha = rng.randint(115, 217) if mode in ("fade_in", "both") else rng.randint(230, 255)
-        else:
-            text_alpha = 255
-
-        text_layer = Image.new("RGBA", (cw, full_h), (0, 0, 0, 0))
-        td = ImageDraw.Draw(text_layer)
-        w_val = rng.randint(242, 255)
-        td.text((tx, ty), text, font=font, fill=(w_val, w_val, rng.randint(238, 255), text_alpha))
-        canvas = Image.alpha_composite(canvas, text_layer).convert("RGB")
-
-        # 50/50 crop tightness variation:
-        #   - inner crop: matches AutoPickTrigger foundRectArea height (inside pill, slight bevel edge)
-        #   - full pill-height crop: includes cream-gold border lines & soft bevel (dialog/Det crops)
-        if rng.random() < 0.50:
-            top_margin = rng.randint(4, 12)
-            bot_margin = rng.randint(4, 12)
-            y0 = max(0, outer_pad_y + (pill_h - th) // 2 - top_margin)
-            y1 = min(full_h, outer_pad_y + (pill_h + th) // 2 + bot_margin)
-            canvas = canvas.crop((0, y0, canvas.width, y1))
-
-        # Occasional mild edge clipping on stress mode (Issue #2664 missing edge pixels)
-        if is_stress and rng.random() < 0.18 and canvas.width > 24:
-            clip_left = rng.randint(0, 2)
-            clip_right = rng.randint(0, 2)
-            canvas = canvas.crop((clip_left, 0, canvas.width - clip_right, canvas.height))
-
-    elif style == "light_ui":
-        pad_x = rng.randint(3, 8)
-        pad_y = rng.randint(2, 6)
-        cw = tw + pad_x * 2
-        ch = th + pad_y * 2
-        br = rng.randint(225, 245)
-        bg_g = rng.randint(215, min(238, br))
-        bg_b = rng.randint(195, min(220, bg_g))
-        arr = np.full((ch, cw, 3), (br, bg_g, bg_b), dtype=np.float32)
-        arr += np_rng.normal(0.0, 2.5, arr.shape).astype(np.float32)
-        # Gentle vertical gradient like parchment menu rows
-        g_line = np.linspace(rng.uniform(-4, 4), rng.uniform(-6, 4), ch, dtype=np.float32)[:, None, None]
-        canvas = Image.fromarray(np.clip(arr + g_line, 0, 255).astype(np.uint8), mode="RGB")
-
-        td = ImageDraw.Draw(canvas)
-        tone = rng.randint(55, 95)
-        text_color = (tone + rng.randint(0, 12), tone, max(35, tone - rng.randint(4, 14)))
-        td.text((pad_x - bbox[0], pad_y - bbox[1]), text, font=font, fill=text_color)
-
-    else:  # dark_ui
-        pad_x = rng.randint(3, 8)
-        pad_y = rng.randint(2, 6)
-        cw = tw + pad_x * 2
-        ch = th + pad_y * 2
-        base_v = rng.randint(20, 55)
-        arr = np.full((ch, cw, 3), (base_v, base_v + rng.randint(0, 6), base_v + rng.randint(2, 12)), dtype=np.float32)
-        arr += np_rng.normal(0.0, 3.0, arr.shape).astype(np.float32)
-        canvas = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
-
-        td = ImageDraw.Draw(canvas)
-        fg_kind = rng.choice(["white", "gold", "orange"])
-        if fg_kind == "white":
-            text_color = (rng.randint(232, 255), rng.randint(232, 255), rng.randint(232, 255))
-        elif fg_kind == "gold":
-            text_color = (rng.randint(240, 255), rng.randint(200, 225), rng.randint(110, 150))
-        else:  # Katheryne orange option
-            text_color = (rng.randint(245, 255), rng.randint(165, 195), rng.randint(70, 100))
-        td.text((pad_x - bbox[0], pad_y - bbox[1]), text, font=font, fill=text_color)
-
-    return apply_degradations(canvas, rng, np_rng)
+    # Simulate the horizontal pickup background gradient, with optional real
+    # background images and an optional user-provided translucent overlay.
+    scene = sample_background(width, height, rng, np_rng, force_bright=style != "pickup_normal").convert("RGBA")
+    if pill_overlay_path:
+        overlay = build_genshin_pill_overlay(width, height, rng, style != "pickup_normal", pill_overlay_path)
+        scene = Image.alpha_composite(scene, overlay)
+    bg = np.asarray(scene.convert("L"), dtype=np.float32)
+    ramp = np.linspace(8, rng.uniform(75, 160), width, dtype=np.float32)[None, :]
+    bg = bg * rng.uniform(0.16, 0.35) + ramp * 0.48
+    if style == "pickup_normal" and rng.random() < 0.35:
+        bg *= rng.uniform(0.05, 0.25)
+    text_intensity = rng.uniform(205, 255)
+    opacity = rng.uniform(0.35, 0.83) if style == "pickup_fade" else rng.uniform(0.84, 1.0)
+    if style == "pickup_glow":
+        halo = np.asarray(mask.filter(ImageFilter.GaussianBlur(rng.uniform(0.7, 1.5))), dtype=np.float32) / 255
+        bg = bg + (255 - bg) * halo * rng.uniform(0.25, 0.6)
+    pixels = bg + (text_intensity - bg) * alpha * opacity
+    if rng.random() < 0.35:
+        # Standalone Yap may pad the 199/221 px crop with black. Preserve
+        # every glyph and vary only the background after the text.
+        occupied = np.flatnonzero(np.max(alpha, axis=0) > 0.01)
+        right = int(occupied[-1]) + 2 if len(occupied) else 0
+        pixels[:, max(rng.choice([199, 221]), right):] = 0
+    if rng.random() < 0.35:
+        pixels += np_rng.normal(0, rng.uniform(0.7, 2.5), pixels.shape)
+    image = Image.fromarray(np.clip(pixels, 0, 255).astype(np.uint8), mode="L")
+    if rng.random() < 0.28:
+        image = image.filter(ImageFilter.GaussianBlur(rng.uniform(0.2, 0.55)))
+    if rng.random() < 0.15:
+        image = Image.fromarray(255 - np.asarray(image), mode="L")
+    return image
 
 
 def _init_worker(font_path: str, font_index: int, bg_files: list[str], pill_overlay_path: str | None) -> None:
@@ -467,24 +344,6 @@ def _init_worker(font_path: str, font_index: int, bg_files: list[str], pill_over
     _WORKER_FONT_INDEX = font_index
     _WORKER_BG_FILES = bg_files
     _WORKER_PILL_OVERLAY = pill_overlay_path
-
-
-def _render_job(args: tuple[str, str, str, str, int]) -> dict[str, str]:
-    out_path_str, rel_path, bucket, text, seed = args
-    rng = random.Random(seed)
-    np_rng = np.random.default_rng(seed)
-    style = rng.choices([s for s, _ in STYLE_WEIGHTS], weights=[w for _, w in STYLE_WEIGHTS], k=1)[0]
-    img = render_sample(
-        text,
-        style,
-        _WORKER_FONT_PATH,
-        _WORKER_FONT_INDEX,
-        rng,
-        np_rng,
-        pill_overlay_path=_WORKER_PILL_OVERLAY,
-    )
-    img.save(out_path_str, format="PNG")
-    return {"path": rel_path, "text": text, "bucket": bucket, "style": style}
 
 
 def _render_job_fixed_style(args: tuple[str, str, str, str, str, int]) -> dict[str, str]:
@@ -502,55 +361,6 @@ def _render_job_fixed_style(args: tuple[str, str, str, str, str, int]) -> dict[s
     )
     img.save(out_path_str, format="PNG")
     return {"path": rel_path, "text": text, "bucket": bucket, "style": style}
-
-
-def build_split_jobs(
-    rows: list[tuple[str, str]],
-    split_name: str,
-    target_num: int,
-    out_dir: Path,
-    rng: random.Random,
-    balanced_styles: bool = False,
-) -> list[tuple]:
-    split_dir = out_dir / split_name
-    split_dir.mkdir(parents=True, exist_ok=True)
-    # Remove stale PNGs if re-running with a smaller count
-    for old in split_dir.glob("*.png"):
-        old.unlink()
-
-    if not rows:
-        raise ValueError(f"Empty corpus rows for split {split_name}")
-
-    # Weight sampling slightly toward items & entities for better Genshin pickup/UI coverage
-    bucket_weights = {"items": 2.4, "entities": 1.6, "ui_short": 1.2, "general_mix": 1.0, "hard_curated": 2.0}
-    weights = [bucket_weights.get(b, 1.0) for b, _ in rows]
-
-    selected: list[tuple[str, str]] = []
-    if balanced_styles:
-        # Ensure all curated hard cases appear first, then fill deterministically
-        curated = [r for r in rows if r[0] == "hard_curated"]
-        others = [r for r in rows if r[0] != "hard_curated"]
-        selected.extend(curated[:target_num])
-        rng.shuffle(others)
-        while len(selected) < target_num:
-            batch = curated + others if others else curated
-            need = target_num - len(selected)
-            selected.extend(batch[:need])
-    else:
-        selected = rng.choices(rows, weights=weights, k=target_num)
-
-    styles = [s for s, _ in STYLE_WEIGHTS]
-    jobs = []
-    for i, (bucket, text) in enumerate(selected):
-        rel_path = f"{split_name}/{i:06d}.png"
-        out_path_str = str(out_dir / rel_path)
-        job_seed = rng.randint(0, 2**31 - 1)
-        if balanced_styles:
-            style = styles[i % len(styles)]
-            jobs.append((out_path_str, rel_path, bucket, text, style, job_seed))
-        else:
-            jobs.append((out_path_str, rel_path, bucket, text, job_seed))
-    return jobs
 
 
 def save_preview_grid(
@@ -571,7 +381,7 @@ def save_preview_grid(
     for m in meta:
         by_style.setdefault(m["style"], []).append(m)
     picks: list[dict[str, str]] = []
-    style_order = ["pickup_normal", "pickup_stress", "light_ui", "dark_ui"]
+    style_order = list(STYLES)
     idx = 0
     while len(picks) < cols * rows and any(by_style.values()):
         st = style_order[idx % len(style_order)]
@@ -599,116 +409,82 @@ def save_preview_grid(
     return grid_path
 
 
-def run_split(
-    split_name: str,
-    rows: list[tuple[str, str]],
-    target_num: int,
-    out_dir: Path,
-    font_path: str,
-    font_index: int,
-    bg_files: list[str],
-    pill_overlay_path: str | None,
-    workers: int,
-    seed: int,
-    balanced_styles: bool = False,
-) -> list[dict[str, str]]:
-    rng = random.Random(seed)
-    jobs = build_split_jobs(rows, split_name, target_num, out_dir, rng, balanced_styles=balanced_styles)
-    worker_fn = _render_job_fixed_style if balanced_styles else _render_job
-    if workers > 1:
-        with ProcessPoolExecutor(
-            max_workers=workers,
-            initializer=_init_worker,
-            initargs=(font_path, font_index, bg_files, pill_overlay_path),
-        ) as ex:
-            meta = list(ex.map(worker_fn, jobs, chunksize=32))
-    else:
-        _init_worker(font_path, font_index, bg_files, pill_overlay_path)
-        meta = [worker_fn(j) for j in jobs]
-
-    label_path = out_dir / f"{split_name}_list.txt"
-    with label_path.open("w", encoding="utf-8", newline="\n") as f:
-        for item in meta:
-            f.write(f"{item['path']}\t{item['text']}\n")
-
-    if split_name in ("val", "hard_eval"):
-        meta_path = out_dir / f"{split_name}_meta.jsonl"
-        with meta_path.open("w", encoding="utf-8", newline="\n") as f:
-            for item in meta:
-                f.write(json.dumps(item, ensure_ascii=False) + "\n")
-
-    style_counts = Counter(m["style"] for m in meta)
-    bucket_counts = Counter(m["bucket"] for m in meta)
-    print(f"[{split_name}] {len(meta):,} images -> {label_path} | styles={dict(style_counts)} | buckets={dict(bucket_counts)}")
-    return meta
-
-
-def main() -> int:
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus-dir", type=Path, default=Path("corpus"))
     parser.add_argument("--out-dir", type=Path, default=Path("data"))
-    parser.add_argument("--font", type=str, default=None, help="Path to TTF/OTF/TTC font (recommend Genshin zh-cn.ttf / HYWenHei)")
-    parser.add_argument("--bg-dir", type=Path, default=None, help="Optional directory of real Genshin screenshots for backgrounds")
-    parser.add_argument("--pill-overlay", type=str, default=None, help="Optional extracted RGBA Genshin pill sprite PNG for compositing")
-    parser.add_argument("--train-num", type=int, default=8000)
-    parser.add_argument("--val-num", type=int, default=800)
-    parser.add_argument("--hard-num", type=int, default=300)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--font", type=str)
+    parser.add_argument("--bg-dir", type=Path)
+    parser.add_argument("--pill-overlay", type=str)
+    parser.add_argument("--train-variants", type=int, default=2)
+    parser.add_argument("--eval-variants", type=int, default=2)
+    parser.add_argument("--rare-threshold", type=int, default=5)
+    parser.add_argument("--rare-extra-variants", type=int, default=2)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    if min(args.train_variants, args.eval_variants, args.workers) < 1:
+        parser.error("Variants and workers must be positive")
+    if min(args.rare_threshold, args.rare_extra_variants) < 0:
+        parser.error("Rare-character settings must be nonnegative")
 
-    font_path, font_index, font_name = detect_font_and_index(args.font)
-    print(f"[font] Using {font_path} (index={font_index}, name='{font_name}')")
-    if args.font is None and Path(font_path).name.lower() != "zh-cn.ttf":
-        print(
-            "[tip] System CJK fallback font selected. In Colab/production training, pass "
-            "--font /path/to/zh-cn.ttf (Genshin HYWenHei UI font) for maximum accuracy gain!"
-        )
-
-    bg_files: list[str] = []
-    if args.bg_dir is not None and args.bg_dir.exists():
-        for ext in ("*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp"):
-            bg_files.extend(str(p) for p in args.bg_dir.rglob(ext))
-        print(f"[bg] Loaded {len(bg_files):,} background screenshots from {args.bg_dir}")
-    else:
-        print("[bg] Using procedural Genshin biome/glare backgrounds (pass --bg-dir for real screenshots).")
-
-    pill_overlay_path: str | None = None
-    if args.pill_overlay:
-        p = Path(args.pill_overlay)
-        if p.exists():
-            pill_overlay_path = str(p)
-            print(f"[pill] Using custom RGBA pill sprite overlay: {pill_overlay_path}")
-        else:
-            print(f"[warn] --pill-overlay not found: {p}, falling back to pixel-matched parametric pill.")
-    else:
-        print("[pill] Using pixel-matched parametric Genshin pill renderer (pass --pill-overlay to use extracted sprite).")
-
+    font, index, name = detect_font_and_index(args.font)
+    with TTFont(font, fontNumber=index) as tt:
+        glyphs = set(tt.getBestCmap())
+    print(f"[font] {name} ({font})")
+    backgrounds = []
+    if args.bg_dir:
+        backgrounds = sorted(str(p) for p in args.bg_dir.rglob("*")
+            if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".webp"})
+    rng = random.Random(args.seed)
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    train_rows = load_corpus_tsv(args.corpus_dir / "train_texts.tsv")
-    val_rows = load_corpus_tsv(args.corpus_dir / "val_texts.tsv")
-    hard_rows = load_corpus_tsv(args.corpus_dir / "hard_eval_texts.tsv")
-
-    run_split("train", train_rows, args.train_num, args.out_dir, font_path, font_index, bg_files, pill_overlay_path, args.workers, args.seed)
-    run_split("val", val_rows, args.val_num, args.out_dir, font_path, font_index, bg_files, pill_overlay_path, args.workers, args.seed + 1)
-    hard_meta = run_split(
-        "hard_eval",
-        hard_rows,
-        args.hard_num,
-        args.out_dir,
-        font_path,
-        font_index,
-        bg_files,
-        pill_overlay_path,
-        args.workers,
-        args.seed + 2,
-        balanced_styles=True,
-    )
-
-    grid_path = save_preview_grid(args.out_dir, hard_meta, font_path, font_index)
-    print(f"[preview] Saved visual check grid -> {grid_path}")
-    return 0
-
+    for split in ("train", "val", "test"):
+        rows = load_corpus_tsv(args.corpus_dir / f"{split}_texts.tsv")
+        texts = list(dict.fromkeys(t for _, t in rows))
+        eligible = [t for t in texts if all(ord(c) in glyphs for c in t)]
+        if not eligible:
+            raise ValueError(f"No glyph-supported strings in {split}")
+        folder = args.out_dir / split
+        folder.mkdir(exist_ok=True)
+        variants = args.train_variants if split == "train" else args.eval_variants
+        frequencies = Counter(c for text in eligible for c in set(text)
+                              if "CJK UNIFIED IDEOGRAPH" in unicodedata.name(c, ""))
+        jobs = []
+        boosted = 0
+        for index_text, text in enumerate(eligible):
+            rare = split == "train" and any(0 < frequencies[c] <= args.rare_threshold for c in text)
+            extra = args.rare_extra_variants if rare else 0
+            boosted += extra
+            for variant in range(variants + extra):
+                # Always include a gradual fade; cycle other appearances by text.
+                style = "pickup_fade" if variant % 2 else STYLES[2 if index_text % 3 == 0 else 0]
+                relative = f"{split}/{len(jobs):07d}.png"
+                jobs.append((str(args.out_dir / relative), relative, split, text, style, rng.randrange(2**31)))
+        meta = []
+        if args.workers == 1:
+            _init_worker(font, index, backgrounds, args.pill_overlay)
+            iterator = map(_render_job_fixed_style, jobs)
+            meta.extend(iterator)
+        else:
+            with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker,
+                    initargs=(font, index, backgrounds, args.pill_overlay)) as executor:
+                for i, row in enumerate(executor.map(_render_job_fixed_style, jobs, chunksize=32), 1):
+                    meta.append(row)
+                    if i % 5000 == 0:
+                        print(f"[{split}] {i}/{len(jobs)}", flush=True)
+        good = []
+        for row in meta:
+            with Image.open(args.out_dir / row["path"]) as im:
+                if round(im.width * 32 / im.height) <= 384:
+                    good.append(row)
+        (args.out_dir / f"{split}_list.txt").write_text(
+            "".join(f"{r['path']}\t{r['text']}\n" for r in good), encoding="utf-8")
+        (args.out_dir / f"{split}_meta.jsonl").write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in good), encoding="utf-8")
+        print(f"[{split}] {len(good)} images, {len(texts)-len(eligible)} texts without glyph coverage, "
+              f"{len(meta)-len(good)} over-width images, {boosted} extra low-frequency samples", flush=True)
+        if split == "val":
+            save_preview_grid(args.out_dir, good, font, index, cols=3, rows=6)
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
