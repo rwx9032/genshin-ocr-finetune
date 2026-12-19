@@ -29,10 +29,16 @@ STYLE_WEIGHTS: list[tuple[str, float]] = [
     ("dark_ui", 0.20),
 ]
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 DEFAULT_FONT_CANDIDATES = [
+    str(REPO_ROOT / "assets" / "fonts" / "zh-cn.ttf"),
+    "assets/fonts/zh-cn.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "C:/Windows/Fonts/msyhbd.ttc",
+    "C:/Windows/Fonts/msyh.ttc",
 ]
 
 # Scene palettes simulating Genshin biomes/lighting for procedural backgrounds
@@ -653,7 +659,7 @@ def main() -> int:
 
     font_path, font_index, font_name = detect_font_and_index(args.font)
     print(f"[font] Using {font_path} (index={font_index}, name='{font_name}')")
-    if args.font is None:
+    if args.font is None and Path(font_path).name.lower() != "zh-cn.ttf":
         print(
             "[tip] System CJK fallback font selected. In Colab/production training, pass "
             "--font /path/to/zh-cn.ttf (Genshin HYWenHei UI font) for maximum accuracy gain!"

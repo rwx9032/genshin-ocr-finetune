@@ -1,0 +1,25 @@
+# Local copyrighted game assets (fonts, UI textures, screenshots)
+assets/
+
+# Downloaded caches, pretrained weights, third-party repos, and training outputs
+cache/
+pretrained/
+output/
+results/
+third_party/
+*.zip
+
+# Generated synthetic dataset splits (keep tracked data/preview_grid.png)
+data/train/
+data/val/
+data/hard_eval/
+data/*_list.txt
+data/*_meta.jsonl
+
+# Python / virtualenv / notebook / OS files
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

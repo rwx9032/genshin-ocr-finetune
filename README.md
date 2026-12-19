@@ -38,7 +38,11 @@ genshin-ocr-finetune/
 ## 二、关于原神字体与 UI 对话框素材
 
 ### 1. 原神字体（强烈建议在 Colab 上提供）
-默认回退使用系统 `Noto Sans CJK SC` 以便本地开箱验证；要获得最大实机精度提升，建议把原神客户端字体（汉仪文黑系，通常为 `zh-cn.ttf` 或游戏目录中的字体资源）上传到 Drive，并传递给 `--font /path/to/zh-cn.ttf`。
+默认优先自动探测本地 `assets/fonts/zh-cn.ttf`，找不到时回退使用系统 `Noto Sans CJK SC`（Windows 下回退微软雅黑）以便开箱验证。要获得最大实机精度提升，可直接从 PC 原神客户端目录提取未加密的原版字体：
+
+- **PC 客户端路径**：`Genshin Impact game\GenshinImpact_Data\StreamingAssets\MiHoYoSDKRes\HttpServerResources\font\zh-cn.ttf`（字体名 `SDK_SC_Web Heavy`，即汉仪文黑-85W）。
+- **本地使用**：复制到项目目录 `assets/fonts/zh-cn.ttf`（已加入 `.gitignore`，不会提交到 Git），`scripts/generate_dataset.py` 会自动加载。
+- **Colab 使用**：上传到 Google Drive 后在 Notebook 中设置 `FONT_PATH`，或直接传参 `--font /path/to/zh-cn.ttf`。
 
 ### 2. 对话/拾取胶囊框 UI 资源
 - 公开的原神贴图仓库 `Escartem/GenshinTextures` 已被 DMCA 下架；如果需要原版 Unity UI 九宫格贴图，只能在本地用解包工具（如 `Escartem/AssetStudio` 或 `Escartem/GIAssetLib`）从游戏资源包提取。
