@@ -1,0 +1,5 @@
+onnx==1.17.0
+onnx2torch==1.5.15
+onnxruntime>=1.18,<2
+numpy>=1.26,<3
+Pillow>=10,<13
