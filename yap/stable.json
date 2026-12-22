@@ -1,0 +1,10 @@
+{
+  "revision": "21483f564476bb904906f0377bff7516f2103b7e",
+  "sha256": {
+    "fade_components.pt": "7c5abfab93b380e6bca8fb6d86c4aa1eb049bc10fbc747a85e81791371d3c764",
+    "index_2_word.json": "5f771b7815ebb74165ed02d3aea769b7a27773437e5cf1498a5619a4044248ec",
+    "model.pt": "fb548e6304a8e0da7460ac2442e8975ec864f7dd88bbde2ea16a2fb1af9976bc",
+    "model_training.onnx": "7803b955b6e8d940f1220253aaa251f73a16d3faa1eb281ef7dfc44d421eb0ed",
+    "training_graph.onnx": "1a6d9a10d71b6ca1394194e9ab60bc4e4584b985be0b75eae0ba3344a109faa4"
+  }
+}

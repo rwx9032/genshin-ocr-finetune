@@ -1,66 +1,54 @@
-# 原神 Yap OCR 微调
+# 原神短文本 OCR · Yap 48 步稳定版
 
-基于 [Yap](https://github.com/Alex-Beng/Yap) 原始 ONNX 识别模型微调短文本，适用于 BetterGI 的 Yap 文字识别引擎。训练采用 PyTorch、CTC 和原模型字符字典，主要覆盖拾取/交互提示、文字渐入、发光及低对比度背景。
+面向《原神》简体中文界面的单行识别模型，适合 BetterGI 中的拾取物品名、交互提示等 1–8 字短文本。输入是已定位的文字裁图。模型结合常规和渐入两个识别分支，在没有文字或整行结果不可靠时返回空字符串。应用可在下一帧重试。
 
-## 模型与字典
+[下载稳定版模型](https://huggingface.co/rwx9032/Genshin-Yap-48-step/tree/21483f564476bb904906f0377bff7516f2103b7e) · [训练与评测说明](yap/README.md) · [上游 Yap](https://github.com/Alex-Beng/Yap)
 
-Yap 输入为 FP32 灰度图 `[N, 1, 32, 384]`，像素范围 `[0, 1]`，输出为 `[24, N, C]`；第 0 类为 CTC 空白。类别数 `C` 与字典长度一致。
+## 在 BetterGI 中使用
 
-- 本机 BetterGI 已安装的模型和配套字典位于 `C:\Program Files\BetterGI\Assets\Model\Yap\`，这对文件实测为 2,201 类。
-- 上游 Yap 提交 `c15882ab8f670a5def84bf89137590d0b4dabdef` 的模型和配套字典为 2,218 类。Colab 默认使用这一对文件，也可以指定上传的 BetterGI 原版模型与字典。
+1. 退出 [BetterGI](https://github.com/babalae/better-genshin-impact)，备份 `Assets/Model/Yap/` 下原有的模型和字典。
+2. 下载 [model_training.onnx](https://huggingface.co/rwx9032/Genshin-Yap-48-step/resolve/21483f564476bb904906f0377bff7516f2103b7e/model_training.onnx) 和 [index_2_word.json](https://huggingface.co/rwx9032/Genshin-Yap-48-step/resolve/21483f564476bb904906f0377bff7516f2103b7e/index_2_word.json)，按原文件名放入该目录。保留 BetterGI 自带的物品清单 `all_list.json`。
+3. 重启 BetterGI，选择 Yap 引擎。CPU 推理无需安装 Python。
 
-两种原版模型均完成了 CPU 前向兼容性验证。训练和导出应始终使用同一对模型与字典。实际游戏截图上的准确率须通过真实样本评测。
+## 识别效果
 
-## 快速开始
+下表来自稳定版 ONNX 在 ONNX Runtime CPU 上的合成单帧测试。常规组使用 2,000 条文本，弱和极弱两组共用另外 2,000 条文本，分别按 12%–24% 和 6.5%–12% 的基础不透明度渲染。测试文本按归一化模板与训练、校准数据隔离。
 
-[在 Colab 打开 Yap 专用笔记本](https://colab.research.google.com/github/rwx9032/genshin-ocr-finetune/blob/Yap/colab_finetune_validation.ipynb)
+| 场景 | 图片数 | 非空输出 | 其中错误 | 输出率 | 输出正确率 | 全部图片整行正确率 |
+|---|---:|---:|---:|---:|---:|---:|
+| 常规 | 2,000 | 1,974 | 6 | 98.70% | 99.70% | 98.40% |
+| 弱对比度 | 2,000 | 1,099 | 3 | 54.95% | 99.73% | 54.80% |
+| 极弱对比度 | 2,000 | 484 | 7 | 24.20% | 98.55% | 23.85% |
+| 无字背景 | 200 | 0 | 0 | 0% | — | 100% |
 
-笔记本包含 GPU 检查、下载 Yap 原版模型、生成数据、基线评测、训练、导出和测试，每一环节可单独运行。
+输出正确率只统计非空结果，要求整行及标点完全匹配。全部图片整行正确率还计入漏识别，无字背景的正确结果为空。例如极弱组有 477 张识别正确、7 张误识别、1,516 张未输出。实机表现随字体、背景和渐入阶段变化，复杂背景仍可能误报。[查看评测记录](https://huggingface.co/rwx9032/Genshin-Yap-48-step/blob/21483f564476bb904906f0377bff7516f2103b7e/metrics.json)
 
-本地 Windows 可在项目目录建立隔离环境，以 RTX 3060 为例使用 PyTorch CUDA 12.8：
+## 从稳定版继续训练
+
+在仓库根目录使用 Python 3.12 虚拟环境。以下 PowerShell 示例使用支持 CUDA 12.8 的 PyTorch。仅做 CPU 验证时可将 `cu128` 换成 `cpu`。
 
 ~~~powershell
 python -m venv .venv
-$py = '.venv/Scripts/python'
+$py = ".\.venv\Scripts\python.exe"
 & $py -m pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
 & $py -m pip install -r yap/requirements-yap.txt
+& $py yap/stable.py download
+& $py yap/stable.py verify
 ~~~
 
-使用当前 BetterGI 的原版文件：
+下载命令根据 [stable.json](yap/stable.json) 固定 Hugging Face 版本并核对五个文件的 SHA-256。权重保存在 `pretrained/stable/`。验证命令比较完整 PyTorch 模型与发布版 ONNX 在批量大小 1、4、5 时的输出。
+
+准备有权使用的中文字体并放到 `assets/fonts/zh-cn.ttf`。以下示例从 TextMap 生成分组数据，微调渐入分支，导出后在同一份测试集上比较两个模型。
 
 ~~~powershell
-$model = 'C:/Program Files/BetterGI/Assets/Model/Yap/model_training.onnx'
-$dict = 'C:/Program Files/BetterGI/Assets/Model/Yap/index_2_word.json'
-& $py yap/finetune.py verify --model $model --dictionary $dict
+& $py scripts/extract_textmap.py --dictionary pretrained/stable/index_2_word.json
+& $py scripts/generate_dataset.py --stable --font assets/fonts/zh-cn.ttf
+& $py yap/stable.py train --stage low --train data/train.tsv --val data/val.tsv --out output/low --epochs 3 --batch 16 --lr 0.00001
+& $py yap/stable.py export --model output/low --out output/bettergi
+& $py yap/stable.py evaluate --labels data/test.tsv
+& $py yap/stable.py evaluate --model output/bettergi --labels data/test.tsv
 ~~~
 
-也可以克隆上游模型到项目的 `third_party/Yap`，并把上述两个变量改为其 `models/` 内的对应文件。
+`output/bettergi/` 中的两个文件可用于部署。公开脚本支持从稳定权重继续微调，重新生成的数据随 TextMap 版本、字体和背景变化，无法逐张还原发布评测集。请在替换模型前用自己的实机裁图复测。
 
-## 数据准备
-
-从简体中文 TextMap 中筛选完整的 1–8 字短文本，保留当前 Yap 字典支持的文本。规范化空白、大小写及连续数字后，同一模板按 90% / 5% / 5% 比例划分到训练、验证或测试集。
-
-~~~powershell
-& $py scripts/extract_textmap.py --dictionary $dict
-& $py scripts/generate_dataset.py --train-variants 2 --eval-variants 2
-~~~
-
-可以用 `--textmap` 指定已有的 TextMap JSON；默认下载到 `cache/TextMapCHS.json`。生成器支持 `--font`、`--bg-dir`、`--pill-overlay` 和 `--workers`。默认对出现在不超过 5 条训练短文本中的汉字额外生成 2 张样本，可用 `--rare-threshold` 和 `--rare-extra-variants` 调整。优先使用本地 `assets/fonts/zh-cn.ttf`，其次是系统 CJK 字体。字体缺失的文本会被报告并跳过。 `data/preview_grid.png` 可用于查看合成样式。
-
-`corpus/summary.json` 记录类别数、分组数量和字典缺失字符，`corpus/character_frequencies.csv` 统计训练文本中汉字的出现频次；`data/{train,val,test}_list.txt` 和相应的 `_meta.jsonl` 保存图像标签与样式。
-
-## 训练及验证
-
-~~~powershell
-& $py scripts/eval_bettergi_onnx.py --model $model --dictionary $dict --image-dir data --labels data/val_list.txt --metadata data/val_meta.jsonl --output results/baseline_val.json
-& $py yap/finetune.py train --model $model --dictionary $dict --image-dir data --train-labels data/train_list.txt --val-labels data/val_list.txt --output output/yap --epochs 3 --batch-size 16 --lr 0.00001
-& $py scripts/export_bettergi_onnx.py --model $model --dictionary $dict --checkpoint output/yap/best.pt --output output/yap/model_training.onnx
-& $py scripts/eval_bettergi_onnx.py --model $model --dictionary $dict --image-dir data --labels data/test_list.txt --metadata data/test_meta.jsonl --output results/baseline_test.json
-& $py scripts/eval_bettergi_onnx.py --model output/yap/model_training.onnx --dictionary $dict --image-dir data --labels data/test_list.txt --metadata data/test_meta.jsonl --output results/finetuned_test.json
-~~~
-
-训练每轮校验，按验证集严格整行准确率保存最佳模型，原模型也参与验证比较。测试报告包含整行准确率、CER、删除错误行数、四字识别为三个字的数量，以及渐入等样式的独立统计。
-
-输出的 ONNX 固定高 32、宽 384，支持动态批次，导出时验证 batch 1、4、5 的 CPU 前向结果。若选定新模型，备份 BetterGI 的 `Assets/Model/Yap/` 中原文件后，将新 `model_training.onnx` 与这次训练使用的原始 `index_2_word.json` 配套替换。
-
-详见 [技术说明](yap/README.md)。
+原始单分支模型的训练入口 `yap/finetune.py` 和 Colab 笔记本保留供旧流程使用。48 步自适应模型的训练、验证和导出统一使用 `yap/stable.py`。

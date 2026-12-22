@@ -52,7 +52,7 @@ def verify(model_path, dictionary_path):
         expected = session.run(None, {session.get_inputs()[0].name: x})[0]
         with torch.no_grad():
             actual = model(torch.from_numpy(x)).cpu().numpy()
-        if actual.shape != (24, batch, len(words)):
+        if actual.shape[0] not in (24, 48) or actual.shape[1:] != (batch, len(words)):
             raise ValueError(f'Unexpected output shape {actual.shape}')
         np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
         print(f'batch={batch} shape={actual.shape} max_abs_diff={np.max(np.abs(actual-expected)):.8g}')
@@ -139,7 +139,7 @@ def evaluate(args):
     predictions = []
     for images, texts in loader:
         output = session.run(None, {session.get_inputs()[0].name: images.numpy()})[0]
-        if output.shape != (24, len(texts), len(words)):
+        if output.shape[0] not in (24, 48) or output.shape[1:] != (len(texts), len(words)):
             raise ValueError(f"Unexpected ONNX shape {output.shape}")
         predictions.extend(zip(texts, decode(torch.from_numpy(output), words)))
     summary = metrics(predictions)
@@ -233,7 +233,7 @@ def export(args):
         with torch.no_grad():
             expected = model(sample).numpy()
         actual = session.run(None, {session.get_inputs()[0].name: sample.numpy()})[0]
-        if actual.shape != (24, batch, len(words)):
+        if actual.shape[0] not in (24, 48) or actual.shape[1:] != (batch, len(words)):
             raise ValueError(f'Invalid output shape {actual.shape}')
         np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
     print(f'Export verified for batches 1, 4, and 5: {args.output}')

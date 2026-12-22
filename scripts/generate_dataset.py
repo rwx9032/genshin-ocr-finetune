@@ -15,7 +15,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from fontTools.ttLib import TTFont
 
-STYLES = ("pickup_normal", "pickup_fade", "pickup_glow")
+STABLE_GROUPS = ("normal", "weak", "extreme", "blank")
+STYLES = ("pickup_normal", "pickup_fade", "pickup_glow") + STABLE_GROUPS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -278,6 +279,35 @@ def build_genshin_pill_overlay(
     return Image.fromarray(arr.astype(np.uint8), mode="RGBA")
 
 
+def render_stable(text, group, font_path, font_index, rng, np_rng):
+    """Render a 285 x 32 pickup crop, then apply BetterGI input geometry."""
+    w, h = 285, 32
+    scene = sample_background(w, h, rng, np_rng)
+    bg = np.asarray(scene.convert("L"), dtype=np.float32)
+    bg = (bg - bg.mean()) * rng.uniform(0.65, 1.5) + rng.uniform(57, 116)
+    bg += np.linspace(rng.uniform(-12, 6), rng.uniform(-4, 22), w)[None, :]
+    pixels = np.clip(bg, 12, 190)
+    if group != "blank":
+        font = ImageFont.truetype(font_path, 3 * rng.randint(25, 31), index=font_index)
+        mask = Image.new("L", (w * 3, h * 3), 0)
+        draw = ImageDraw.Draw(mask)
+        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+        x = 3 * rng.randint(2, 10) - left
+        y = (h * 3 - (bottom - top)) // 2 - top + 3 * rng.randint(-2, 2)
+        draw.text((x, y), text, font=font, fill=255)
+        alpha = np.asarray(mask.resize((w, h), Image.Resampling.LANCZOS), dtype=np.float32) / 255
+        ranges = {"normal": (0.84, 1.0), "weak": (0.12, 0.24), "extreme": (0.065, 0.12)}
+        opacity = rng.uniform(*ranges[group])
+        gradient = np.linspace(rng.uniform(0.75, 1.05), rng.uniform(0.72, 1.05), w)
+        pixels += (rng.uniform(200, 248) - pixels) * alpha * opacity * gradient
+    pixels += np_rng.normal(0, rng.uniform(0.25, 1.5), pixels.shape)
+    pixels = np.uint8(np.clip(pixels, 0, 255))
+    if rng.random() < 0.25:
+        pixels = cv2.GaussianBlur(pixels, (3, 3), rng.uniform(0.25, 0.6))
+    crop = cv2.resize(pixels, (221, 32), interpolation=cv2.INTER_LINEAR)
+    return Image.fromarray(np.pad(crop, ((0, 0), (0, 163))))
+
+
 def render_sample(
     text: str,
     style: str,
@@ -287,6 +317,8 @@ def render_sample(
     np_rng: np.random.Generator,
     pill_overlay_path: str | None = None,
 ) -> Image.Image:
+    if style in STABLE_GROUPS:
+        return render_stable(text, style, font_path, font_index, rng, np_rng)
     if style not in STYLES:
         raise ValueError(f"Unknown pickup style: {style}")
 
@@ -422,6 +454,8 @@ def main():
     parser.add_argument("--rare-extra-variants", type=int, default=2)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--stable", action="store_true",
+                        help="Render normal, weak, extreme and background samples for stable.py")
     args = parser.parse_args()
     if min(args.train_variants, args.eval_variants, args.workers) < 1:
         parser.error("Variants and workers must be positive")
@@ -455,6 +489,15 @@ def main():
             rare = split == "train" and any(0 < frequencies[c] <= args.rare_threshold for c in text)
             extra = args.rare_extra_variants if rare else 0
             boosted += extra
+            if args.stable:
+                # Keep the three renditions together in the same text split.
+                styles = ["normal", "weak", "extreme"] * (1 + extra)
+                if index_text % 5 == 0:
+                    styles.append("blank")
+                for style in styles:
+                    relative = f"{split}/{len(jobs):07d}.png"
+                    jobs.append((str(args.out_dir / relative), relative, split, text, style, rng.randrange(2**31)))
+                continue
             for variant in range(variants + extra):
                 # Always include a gradual fade; cycle other appearances by text.
                 style = "pickup_fade" if variant % 2 else STYLES[2 if index_text % 3 == 0 else 0]
@@ -477,6 +520,12 @@ def main():
             with Image.open(args.out_dir / row["path"]) as im:
                 if round(im.width * 32 / im.height) <= 384:
                     good.append(row)
+        if args.stable:
+            for row in good:
+                if row["style"] == "blank":
+                    row["text"] = ""
+            (args.out_dir / f"{split}.tsv").write_text(
+                "".join(f"{r['path']}\t{r['text']}\t{r['style']}\n" for r in good), encoding="utf-8")
         (args.out_dir / f"{split}_list.txt").write_text(
             "".join(f"{r['path']}\t{r['text']}\n" for r in good), encoding="utf-8")
         (args.out_dir / f"{split}_meta.jsonl").write_text(
